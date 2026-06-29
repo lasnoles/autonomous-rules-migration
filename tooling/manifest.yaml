@@ -1,0 +1,125 @@
+# Tool manifest — the pinned WHAT (environment-independent).
+#
+# This declares every tool a skill/stage needs, its pinned version, how to
+# VERIFY it, and a container image (preferred, host-portable). It does NOT say
+# how to install on a given host — that's adapted per environment by the INTAKE
+# preflight step (`architecture/tooling-and-provisioning.md`), which always
+# converges to these pinned versions and verifies. Same rule snapshot + same
+# manifest → same toolchain → reproducible generation and reproducible parity.
+#
+# Policy: pinned + verified. Prefer running tools via their container image so
+# host differences collapse. Host install is a fallback; ad-hoc/floating
+# installs are NOT allowed. A tool that can't be installed+verified → raise a
+# Question (open-question-resolution §5), never silently skip.
+#
+# THE ORACLE IS SPECIAL: the GraalJS old-engine runtime is the behavior ground
+# truth (`equivalence-and-replay.md` §1). It is pinned by BOTH version AND the
+# rule snapshot it is loaded with (`oracleSnapshot.ruleSnapshotHash`). If either
+# drifts, every parity verdict is silently corrupted — so a version OR snapshot
+# mismatch is always blocking, never adapted away.
+
+manifestVersion: "1.0"
+
+defaults:
+  runtime: container            # container | host — prefer container when available
+  onMissing: install-pinned     # install the pinned version, then re-verify
+  onUnresolved: raise-question  # can't install/verify → block + ask a human
+  recordProvenance: true        # write resolved versions + toolchainHash into provenance
+
+# ── Generated-target build toolchain (compiles the Java the autopilot emits) ──
+# Fixed by the target: deterministic Java (common core + market×product modules).
+buildToolchain:
+  - id: jdk
+    version: "21.0.x-tem"
+    purpose: "compile + run the generated common core / segment modules"
+    verify: "java -version 2>&1 | grep 21.0"
+    image: "docker.io/library/eclipse-temurin:21"
+    install: { sdkman: "sdk install java 21.0.x-tem", winget: "EclipseAdoptium.Temurin.21.JDK", apt: "apt-get install -y temurin-21-jdk" }
+    usedBy: [code-generator, validation, devops, integration-verifier]
+  - id: maven
+    version: "3.9.x"
+    purpose: "build the generated Java target repo"
+    verify: "mvn -v | grep 3.9"
+    image: "docker.io/library/maven:3.9-eclipse-temurin-21"
+    install: { sdkman: "sdk install maven 3.9.x", apt: "apt-get install -y maven", brew: "maven" }
+    usedBy: [code-generator, validation, integration-verifier]
+  - id: gradle
+    version: "8.x"
+    purpose: "build the generated Java target repo (alt to Maven)"
+    verify: "gradle -v | grep -E 'Gradle 8'"
+    image: "docker.io/library/gradle:8-jdk21"
+    install: { sdkman: "sdk install gradle 8.x", brew: "gradle" }
+    optional: true
+    usedBy: [code-generator, validation, integration-verifier]
+
+# ── Agent capability tools (the system's own tooling) ───────────────────────
+tools:
+  # ANALYZE — parse legacy JS rules → READS/WRITES/GUARDED_BY/Effect (L1)
+  - id: js-ast
+    version: "babel-parser@7.24.x"
+    purpose: "parse each RawRule.js; extract READS/WRITES/guards/effects for L1"
+    verify: "node -e \"require('@babel/parser').parse('1')\" && echo OK"
+    image: "docker.io/library/node:20-alpine"
+    install: { npm: "npm i -g @babel/parser@7.24.x" }
+    note: "acorn or GraalJS's parser are accepted equivalents; pin whichever the run uses"
+    usedBy: [rule-analyzer]
+
+  # ORACLE — the old engine; behavior ground truth, pinned by version AND snapshot
+  - id: oracle-graaljs
+    version: "graaljs@23.1.x (graalvm-ce 21)"
+    purpose: "THE ORACLE: run the exact rule snapshot to produce authoritative output HashMaps"
+    verify: "js --version | grep 23.1"
+    image: "localhost/old-engine-oracle:run-xyz"   # built by devops FROM the rule snapshot; tagged oracleImageDigest
+    install: { sdkman: "sdk install java 21.0.x-graalce" }
+    # Preflight verifies not just the version but that it is loaded at
+    # oracleSnapshot.ruleSnapshotHash below. A snapshot mismatch is blocking.
+    blocking: true
+    usedBy: [rule-harvest, validation, replay, integration-verifier]
+
+  # GRAPH — the L0–L5 rule semantic graph
+  - id: neo4j
+    version: "5.x"
+    purpose: "rule semantic graph store (live mode); portable in-mem/NDJSON driver skips the server"
+    verify: "cypher-shell -v | grep 5."
+    image: "docker.io/library/neo4j:5"
+    optional: true   # in-mem driver is the portable fallback
+    usedBy: [rule-harvest, rule-analyzer, segmentation-analyzer, commonality-extractor, planner]
+
+  # TRACE STORE — the production input/output corpus, keyed by (market,product)
+  - id: trace-reader
+    version: "trace-store-cli@1.x"
+    purpose: "read captured production input/output traces (the golden-replay corpus)"
+    verify: "trace-store-cli ping"
+    image: "localhost/trace-store-cli:run-xyz"
+    usedBy: [segmentation-analyzer, validation, replay, integration-verifier]
+
+  # DEVOPS / RUNTIME — rootless containers for oracle, Java engine, graph, deps
+  - id: podman
+    version: "podman@5.x"
+    purpose: "run the oracle, the Java engine, the graph DB, and dependents as rootless containers"
+    verify: "podman --version | grep ' 5.'"
+    install: { brew: "podman", apt: "apt-get install -y podman", winget: "RedHat.Podman", note: "rootless; `podman machine` on macOS/Windows" }
+    # no image — it IS the container runtime
+    usedBy: [devops, validation, replay, integration-verifier]
+
+  # COMMON
+  - id: git
+    version: "2.x"
+    purpose: "per-segment target-source branches; PR-based landing of generated Java"
+    verify: "git --version"
+    install: { brew: "git", apt: "apt-get install -y git", winget: "Git.Git" }
+    usedBy: ["all"]
+  - id: jq
+    version: "1.7"
+    purpose: "shape IR / parity / trace JSON in scripts"
+    verify: "jq --version"
+    install: { brew: "jq", apt: "apt-get install -y jq", winget: "jqlang.jq" }
+    usedBy: ["all"]
+
+# ── The oracle's data pin — as hard as its version ───────────────────────────
+# The oracle image is built FOR this snapshot; preflight checks the running
+# oracle is loaded at exactly this hash. Both are bound into every parity result
+# alongside toolchainHash + oracleImageDigest (`equivalence-and-replay.md` §7).
+oracleSnapshot:
+  ruleSnapshotHash: "sha256:…"      # set per run from the rule-DB snapshot under migration
+  oracleImageDigest: "sha256:…"     # digest of localhost/old-engine-oracle:run-xyz, recorded in provenance

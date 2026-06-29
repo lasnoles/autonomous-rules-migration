@@ -1,0 +1,99 @@
+# Commonality-extraction sub-workflow.
+# Invoked by the DECOMPOSE stage of decomposition.yaml, owned by the
+# `commonality-extractor` skill (L3). Detects near-duplicate rules created by
+# copy-paste-tweak, lifts the shared shape to one algorithm, and pushes the
+# differences into data (decision tables) or strategies — so adding a market
+# becomes a table row, not a new rule. See architecture/commonality-extraction.md.
+
+apiVersion: rules-migration/v1
+kind: Workflow
+metadata:
+  name: commonality-extraction
+  description: Cluster near-duplicate rules → decision-table / parameterized-step / strategy, with a coverage assertion.
+
+inputs:
+  ruleSet: { type: string, required: true }
+  nonDeadRules: { type: list, required: true }      # rules that survived dead-rule pruning (L2)
+  segmentAxes: { type: list, default: [market, product] }
+
+config:
+  treeEditDistanceK: 3                              # near-duplicate threshold on the normalized shape
+  confidenceFloor: 0.75                             # below → flag the merge for review
+  reviewStrategyExtractions: true                   # any strategy / rule-count-changing merge surfaces (gates.review)
+
+stages:
+  - id: normalize
+    description: Canonicalize each rule's EFFECT ast so clones are comparable by shape, not text.
+    skill: commonality-extractor
+    steps:
+      - stripSegmentGuard: true                     # guard already lifted to routing (guard-to-router)
+      - canonicalizeVarNames: true
+      - foldConstantsToHoles: true                  # e.g. 0.05 → ?RATE
+      - normalizeCommutativeOps: true
+    produces: normalizedEffectShape
+
+  - id: cluster
+    description: Fingerprint shapes and group exact + near duplicates.
+    skill: commonality-extractor
+    steps:
+      - hashShape: tree-fingerprint                 # identical → exact clones
+      - groupByDistance: "<= treeEditDistanceK"     # near → near-duplicates
+    writes:                                         # L3
+      nodes: [ Cluster ]                            # commonShape + varyingParams (keyed by segment)
+      edges: [ MEMBER_OF, VARIES_BY ]               # VARIES_BY → the differing ContextField (market/product)
+
+  - id: conflict-guard
+    description: Never merge across an unresolved legacy write-conflict.
+    skill: commonality-extractor
+    reads: [ L1 ]                                   # CONFLICTS_WITH / PRECEDES facts
+    rule: >
+      if two cluster members write the same key under overlapping applicability,
+      preserve the legacy evaluation order in the merged algorithm OR split the cluster.
+    onUnresolvedConflict: { block: cluster, until: determinism-and-conflict-pins-order }
+
+  - id: decide-extraction
+    description: Choose how each cluster collapses (commonality-extraction.md §3).
+    skill: commonality-extractor
+    decide:                                         # sets Cluster.extractAs + a code-gen recipe hint
+      - when: "members differ only by constant values"   then:
+          extractAs: decision-table                 # one common Step + DecisionTable keyed by (market,product)
+          recipeHint: cluster-to-decision-table
+      - when: "members differ by a small bounded param set, shared control flow" then:
+          extractAs: parameterized-step             # one Step taking a params record fed from a table
+          recipeHint: cluster-to-decision-table
+      - when: "members differ in control flow / structure" then:
+          extractAs: strategy                       # strategy interface + one impl per segment/sub-group
+          recipeHint: guard-to-router               # strategy resolved by the router
+          review: true                              # requireHumanFor: segment-strategy
+      - else:                                       # singleton — no cluster
+          extractAs: singleton-step                 # plain common Step, or a step in that segment's module
+          recipeHint: rule-to-step
+
+  - id: synthesize-tables
+    description: For decision-table / parameterized-step clusters, build the table.
+    skill: commonality-extractor
+    when: "cluster.extractAs in [decision-table, parameterized-step]"
+    writes:                                         # L3
+      nodes: [ DecisionTable ]                      # inputs = varying axes; output = the hole(s)
+      edges: [ PARAMETERIZES ]                      # Cluster → DecisionTable
+    completenessCheck:                              # commonality-extraction.md §4
+      everyLiveSegmentResolvesToRowOrDefault: true  # a live segment with no row is a coverage Gap (rule missed)
+      defaultOnlyIfCatchAllMemberGuard: true        # otherwise null; a missing lookup is a Gap, never a silent default
+
+  - id: coverage-assert
+    description: The invariant the IR COVERS edge depends on.
+    skill: commonality-extractor
+    guard:
+      everyNonDeadRuleInExactlyOneClusterOrSingleton: true
+      everyLowConfidenceMergeFlagged: true          # confidence < confidenceFloor → proposed but surfaced
+    onViolation: { raiseGap: uncovered-rule, block: true }   # loud failure — feeds planner
+
+outputs:
+  clusters: artifacts/<run>/clusters.md             # commonShape + varyingParams + chosen extractAs + recipe hint
+  decisionTables: artifacts/<run>/decision-tables/  # one resource per table (diff-able data)
+  deadRuleRegister: artifacts/<run>/dead-rules.md   # L2 register confirmed against clusters
+note: >
+  Clustering is heuristic and optimizes CODE QUALITY only. The differential oracle
+  (equivalence-and-replay.md) is the correctness backstop: even a wrong merge cannot
+  reach CUTOVER unless its outputs match the old engine key-by-key.
+events: { emitOn: every-transition, sink: run-event-store }

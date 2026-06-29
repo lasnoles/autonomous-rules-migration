@@ -1,0 +1,58 @@
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor backups
+*~
+*.swp
+
+# Runtime / generated (this repo is the design + skill spec; runs produce these)
+/wiki/                      # OKF run wiki projection
+/artifacts/                 # IR docs, decision tables, diff/parity reports
+/status.json
+*.log
+node_modules/
+__pycache__/
+
+# Rule semantic graph store (derived L0–L5; regenerable from the rule snapshot)
+/graph-db/
+/graph-store/
+*.graphdb
+
+# Captured production trace corpora (may be sensitive and/or large — never commit)
+/traces/
+/corpora/
+*.trace
+*.trace.jsonl
+
+# Oracle (old engine) container images / runtime artifacts
+/oracle/images/
+*.tar                        # exported podman/docker image layers
+/oracle/runtime/
+
+# Generated Java build output (the target common core + segment modules)
+/generated/
+/target/
+*.class
+*.jar
+
+# Orchestrator state store / checkpoints (per-segment + per-unit position, event log)
+/state/
+/checkpoints/
+*.ckpt
+
+# Secrets / DB credentials (rule DB is read-only, but the URL/creds are still secret)
+.env
+.env.*
+*.pem
+*credentials*.json
+secrets/
+
+# JetBrains IDE
+.idea/
+*.iml

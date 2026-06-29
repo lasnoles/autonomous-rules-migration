@@ -1,0 +1,92 @@
+# DecompositionUnit execution workflow under the shadow-then-cutover playbook.
+# Invoked per unit/segment from decomposition.yaml's `execute` stage. Implements
+# the unit machine (state-machine §2) and the seam's three phases
+# (cutover-and-seams.md §4). The Java is generated behind the RuleEngineFacade
+# seam DEFAULT-OFF; only a per-segment flag flip ever routes traffic to it, and
+# rollback is an O(1) flip back to the old engine. This IS the default playbook.
+
+apiVersion: rules-migration/v1
+kind: Workflow
+meta:
+  playbook: true
+  selector: "default — clean trace coverage, no unresolved CONFLICTS_WITH"
+metadata:
+  name: per-segment-cutover
+  description: Generate → validate → risk → shadow → cut over one (market,product) segment behind the seam, with O(1) rollback.
+
+inputs:
+  unit: { type: object, required: true }       # an IR DecompositionUnit
+  seam: { type: object, required: false }       # SEAM-routing (segment-router) guarding it
+
+isolation:
+  worktreePerUnit: true
+  crossSegmentContractLock: true                # serialize units sharing a common-core Step or table
+
+stages:
+  - id: generate
+    state: GENERATED
+    skill: code-generator
+    produces: candidate-java                    # pure Steps / DecisionTable / SegmentRouter dispatch
+    strategy:                                   # recipe ladder, llm last (recipes/)
+      preferred: recipe                         # rule-to-step | cluster-to-decision-table | guard-to-router | context-to-type
+      fallback: llm-fallback
+    guard:
+      compiles: true
+      coversItsRules: true                      # the unit's COVERS set is fully lowered
+    onFail:
+      - retryWithFallbackStrategy: true         # recipe → llm-fallback
+      - else: FAILED
+
+  - id: validate
+    state: VALIDATED
+    skill: validation
+    also: { skill: replay }                     # golden-replay over the segment's prod-trace corpus
+    equivalence:                                # equivalence-and-replay.md
+      oracle: old-engine@graaljs                # the live old engine, loaded at ruleSnapshotHash
+      modes: [ golden-replay, differential ]    # traces + generated inputs run through the oracle
+      compareKeys: "{{ unit.equivalence.compareKeys }}"   # only the output keys this unit owns
+      tolerance: "{{ unit.equivalence.tolerance }}"       # exact | numeric:1e-9
+    guard:
+      buildGreen: true
+      parityProven: true                        # Java == oracle key-by-key over the bound corpus
+      coverage: ">= floor"                      # corpus exercises the unit's rules/branches
+      traceCorpusPerSegment: ">= minTraceCorpusPerSegment"   # default 1000
+    onFail: { to: FAILED, feedback: planner }   # diff divergence; re-plan / re-generate / re-cluster
+
+  - id: risk
+    state: RISK_SCORED
+    skill: risk-assessment
+    produces: RiskScore                         # factors incl. trafficShare, parityConfidence, conflictDensity, llmGenerated
+    decision:                                   # mirrors state-machine §2 — ORDER MATTERS (first match wins)
+      - when: "unit.kind in autonomy.requireHumanFor" then: PAUSED   # override, evaluated FIRST regardless of score
+      - when: "risk >= autonomy.blockAbove"            then: BLOCKED
+      - when: "risk <= autonomy.autoApplyCeiling"      then: SHADOWING
+      - else: PAUSED                                                  # middle band
+
+  # ── Seam phase 1: SHADOW (old engine serves; java compared live) ──
+  - id: shadow
+    state: SHADOWING
+    action: land-behind-seam-set-flag-shadow    # routing-flags[segment].route = "shadow"
+    seamDefaultOff: true                        # generating java does NOT route traffic to it
+    runs:
+      serves: old-engine                        # users see the old engine — zero impact
+      parallel: java-engine                     # same input, compared key-by-key (compareKeys, tolerance)
+    streamsDivergencesTo: [ okf-wiki, alert ]
+    guard:                                      # shadow-green gate (decomposition-ir.md §5 cutover)
+      shadowGreenHours: ">= requireShadowGreenHours"   # default 24
+      divergenceRate: "== 0.0"                  # maxDivergenceRate
+    onDivergence: { stay: SHADOWING, surface: divergingInputs }   # NEVER cut over on red
+
+  # ── Seam phase 2: CUTOVER (single idempotent flag flip) ──
+  - id: cutover
+    state: CUTOVER
+    action: flip-segment-to-java                # routing-flags[segment].route = "java"
+    idempotent: true                            # keyed by (runId, segment, ruleSnapshotHash, "java") — no double-flip on resume
+    ordering: ascending-trafficShare            # smallest blast radius first (cutover-and-seams.md §5)
+    postCutover:
+      trailingShadow: true                      # java serves; old engine runs as silent oracle behind it
+      onDivergence: { subWorkflow: rollback }   # O(1) flip back to old — auto ROLLED_BACK
+
+terminalStates: [ CUTOVER, PAUSED, BLOCKED, ROLLED_BACK, FAILED ]
+rollback: flip-segment-to-old                   # the Java stays in place; only the flag changes
+events: { emitOn: every-transition, sink: run-event-store }

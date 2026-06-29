@@ -1,0 +1,158 @@
+# Master rules-migration workflow.
+# Declarative binding of the run state machine (architecture/orchestration-
+# state-machine.md §1) to skill invocations. The `orchestrator` skill executes
+# this. Each stage maps to a skill and a rule-graph layer (graph/node-types.md);
+# guards must pass before the next stage runs. This is the MAIN pipeline that
+# carries a DB-stored JS rules engine into deterministic decomposed Java.
+
+apiVersion: rules-migration/v1
+kind: Workflow
+metadata:
+  name: decomposition
+  description: End-to-end harvest → analyze → segment → decompose → plan → generate → validate → cut-over pipeline.
+
+# Inputs are populated by the orchestrator from the run's Target Spec
+# (input/<run>.md, template input/target-spec.md) — the source of truth for
+# intent. Values below are the fallback defaults when the spec omits them.
+inputs:
+  ruleSets: { type: list, required: true }            # from spec scope.ruleSets (DB tables/ruleflows)
+  segmentAxes: { type: list, default: [market, product] }   # the partition axes
+  objective: { type: string, required: true }         # from spec scope.objective
+  constraints: { type: list, default: [] }            # HARD — e.g. "no output change vs old engine"
+  environment: { type: enum, values: [dry-run, shadow, staged, prod-rollout], default: staged }
+
+autonomy:
+  autoApplyCeiling: 0.4
+  pauseAboveCeiling: true            # ceiling < risk < blockAbove → PAUSED (matches IR gates.risk)
+  blockAbove: 0.8
+  requireHumanFor: [dead-rule-prune, segment-strategy, llm-fallback-generated]
+  approachGate: review              # auto | review (surface if any non-default playbook) | always — execution-playbooks.md §4
+
+concurrency:
+  maxRuleSets: 2
+  maxUnitsConcurrent: 6             # within a wave, units whose dependsOn are CUTOVER/VALIDATED
+
+# ── Run machine (once per rule set) ─────────────────────────────
+stages:
+  - id: intake
+    state: INTAKE
+    action: preflight-pin-toolchain
+    checks:
+      - ruleDbSnapshotReachable: true     # read-only snapshot
+      - oracleReachable: true             # old engine (GraalJS) stands up
+    writes: [ runConfig, toolchainHash ]
+    onError: pause
+
+  - id: harvest
+    state: HARVEST
+    skill: rule-harvester
+    reads: [ ruleDb ]                     # read-only
+    writes: L0                            # RawRule, RuleSet, ContextKey
+    guard:
+      graphLayerWritten: L0
+      ruleSnapshotHashRecorded: true
+      ruleCount: "> 0"
+
+  - id: analyze
+    state: ANALYZE
+    skill: rule-analyzer
+    reads: [ L0 ]
+    writes: L1                            # Effect, reads/writes/guards, deps, conflicts, ContextSchema
+    guard:
+      graphLayerWritten: L1
+      everyRuleParsedOrMarkedDynamic: true   # parse failure → marked `dynamic` + Gap, never silent
+
+  - id: segment
+    state: SEGMENT
+    skill: segmentation-analyzer
+    reads: [ L0, L1 ]
+    writes: L2                            # Segment, APPLIES_TO, PARTITIONED_AS, DeadRule, TAG_MISMATCH
+    guard:
+      graphLayerWritten: L2
+      everyRulePartitioned: true          # exactly one PARTITIONED_AS, or DEAD
+      segmentsCrossCheckedVsTraces: true  # live (market,product) catalog confirmed against prod traces
+
+  - id: decompose
+    state: DECOMPOSE
+    skill: commonality-extractor
+    reads: [ L1, L2 ]
+    writes: L3                            # Cluster, DecisionTable, finalized dead-rule register
+    subWorkflow: commonality-extraction   # cluster near-dups → table/parameterized-step/strategy
+    guard:
+      graphLayerWritten: L3
+      everyNonDeadRuleClusteredOrSingleton: true   # coverage assertion (feeds IR COVERS)
+
+  - id: plan
+    state: PLAN
+    skill: planner
+    reads: [ L0, L1, L2, L3 ]
+    writes: L4
+    emits: [ decomposition-ir, approach-proposal ]   # selects an execution playbook per unit/segment
+    guard:
+      irValid: true
+      coverageInvariantHolds: true        # every non-dead RawRule COVERS-ed by exactly one unit
+      everyUnitHasPlaybook: true
+
+  - id: approach-gate
+    state: APPROACH_GATE                  # between PLAN and EXECUTE (execution-playbooks.md §4)
+    gate: "{{ autonomy.approachGate }}"   # auto | review | always
+    surfaceWhen:                          # review → surface only if a non-default playbook was chosen
+      review: "ir.approach.selections has any playbook != shadow-then-cutover"
+      always: true
+      auto: false
+    onSurface: { raiseQuestion: approach-proposal, wait: true }   # waits for approve/redirect
+    onApprove: { set: "ir.approach.status = approved" }
+    onRedirect: { to: plan }              # planner re-selects playbooks
+    guard: { approachApproved: true }
+
+  - id: execute
+    state: EXECUTE
+    # Fans out the DecompositionUnit machine per unit, wave by wave
+    # (decomposition-ir.md §3: W0 context-model+router, W1 common, W2 segments, W3 assembly+prune).
+    # Each unit is delivered by collaborating EXECUTE roles (state-machine §2):
+    roles:
+      developer: { skill: code-generator }   # lower IR unit → pure Java Steps / tables (recipe → llm-fallback)
+      devops:    { skill: devops }            # stand up old engine as oracle (GraalJS, Podman) + Java engine
+      tester:    { skill: validation }        # differential + golden-replay parity against the oracle
+    subWorkflow: "{{ unit.playbook }}"        # dispatch through the unit's selected playbook (default shadow-then-cutover)
+    forEach: { wave: ir.waves, unit: wave.units }
+    with: { unit: "{{ unit }}", seam: "{{ unit.seamRef }}", autonomy: autonomy }
+    guard: { allUnitsTerminal: true }
+
+  - id: integrate
+    state: INTEGRATE
+    skill: integration-verifier
+    subWorkflow: differential-replay        # full-topology E2E parity vs the oracle
+    with: { ruleSets: inputs.ruleSets, cutoverSegments: "{{ ir.cutoverSegments }}" }
+    guard:                                  # exit criteria — state-machine §6
+      topologyHealthy: true                 # Java engine + old-engine oracle + deps under Podman
+      e2eParityGreen: true                  # held-out traces across all cutover segments, key-by-key
+      noNonTerminalSegment: true
+      noUnsignedDeadRuleDrop: true
+      noDanglingExternalPlaceholder: true   # no open CALLS_EXTERNAL on a cutover segment
+      noOpenBlockingQuestion: true
+      noShadowDivergenceInTrailingWindow: true
+
+  - id: complete
+    state: COMPLETE
+    action: emit-run-report-and-audit-manifest
+    includes: [ okf-run-wiki, gaps-register, parity-report, dead-rule-register, routing-flags, tokens-report ]
+    guard: { integrateCertified: true }
+
+# ── Observability, resume & cost (run-state-observability.md) ────
+events:
+  emitOn: every-transition                # state-machine §4; each event carries tokens + provenance
+  sink: run-event-store
+observability:
+  historian: { skill: run-historian, on: every-transition }   # folds events into the OKF wiki
+  artifacts:
+    okfWiki: wiki/<runId>/                 # index.md (=STATUS.md) + log.md (=state machine) + concept pages
+    status: { human: wiki/<runId>/index.md, machine: status.json }
+    routingFlags: wiki/<runId>/routing-flags.jsonc   # per-segment old|shadow|java (projection of L2)
+    tokens: wiki/<runId>/tokens.md         # rollup step → unit → stage → ruleSet → run
+  liveConsole: "migrate watch <runId>"
+  alertOn: [ PAUSED, BLOCKED, NEEDS_HUMAN, ROLLED_BACK, FAILED ]
+resume:
+  resumable: true
+  command: "migrate run --resume <runId>"
+  guarantees: [ no-recompute-unchanged, no-duplicate-flag-flip, tokens-accumulate-across-restarts ]

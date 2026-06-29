@@ -1,0 +1,58 @@
+# Rollback workflow.
+# Invoked when a post-cutover divergence is detected (trailing-shadow or a
+# monitoring alert shows Java != old engine) or manually. Rollback here is the
+# cheapest possible operation: an O(1) flip of the segment's routing flag back to
+# the old engine, which is still loaded with the same ruleSnapshotHash and
+# immediately reclaims that segment's traffic. No code revert, no redeploy, no DB
+# restore. See architecture/cutover-and-seams.md §6.
+
+apiVersion: rules-migration/v1
+kind: Workflow
+metadata:
+  name: rollback
+  description: Flip a segment's routing flag back to the old engine (O(1)) and record why, then feed the failure back to the planner.
+
+inputs:
+  segment: { type: object, required: true }       # the (market,product) Segment to revert
+  unit: { type: object, required: false }          # the segment-module DecompositionUnit
+  reason: { type: string, required: true }         # post-cutover-divergence | slo-breach | manual
+  seam: { type: object, required: true }           # SEAM-routing (the old engine coexists, so rollback is always available)
+
+# Rollback is ALWAYS the same O(1) mechanism — the old engine never went away
+# while any segment was non-terminal (cutover-and-seams.md §7).
+strategy: flip-segment-to-old                      # routing-flags[segment].route = "old"
+
+stages:
+  - id: halt
+    action: stop-further-cutover                   # freeze the cutover wave immediately
+
+  - id: flip
+    action: "{{ strategy }}"
+    idempotent: true                               # route=old re-applied is a no-op; keyed by (runId, segment, snapshot, "old")
+    effect: old-engine-reclaims-segment            # loaded at the same ruleSnapshotHash → correct behavior instantly
+    guard: { previousBehaviorRestored: true }      # the old engine is, by definition, the oracle
+
+  - id: verify
+    skill: validation
+    action: confirm-old-engine-serving
+    guard: { segmentRoutedToOld: true, divergenceAlertsCleared: true }
+
+  - id: record
+    action: mark-segment
+    setStatus: ROLLED_BACK                         # Segment.status = rolledback (node-types.md)
+    annotate:
+      reason: "{{ reason }}"
+      evidence: [ divergence-diff, trailing-shadow-snapshot, monitoring-snapshot ]
+    note: the Java code stays in place — it just stops being routed to
+
+  - id: feedback
+    action: notify-planner
+    payload: { unit: "{{ unit.id }}", segment: "{{ segment }}", outcome: ROLLED_BACK, reason: "{{ reason }}" }
+    # A fixed unit can be re-validated and re-shadowed WITHOUT re-generating, then
+    # safely re-flipped forward (flips are idempotent — no "stuck half cutover").
+
+postconditions:
+  - segmentServedByOldEngine: true                 # at last-good behavior
+  - auditTrailUpdated: true
+  - rollbackWasConstantTime: true                  # single flag write, no code change
+events: { emitOn: every-transition, sink: run-event-store }

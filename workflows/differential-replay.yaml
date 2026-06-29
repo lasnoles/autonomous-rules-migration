@@ -1,0 +1,104 @@
+# Differential replay & equivalence workflow.
+# The proof spine of the migration. Invoked at VALIDATE (per unit, via
+# per-segment-cutover.yaml) and at INTEGRATE (full system, via decomposition.yaml).
+# Stands up the OLD ENGINE as a live ORACLE (devops), replays captured production
+# traces AND generated differential inputs through the Java, compares key-by-key
+# against the oracle, and emits a parity report. There is no trustworthy spec —
+# what the old engine outputs IS the spec. See architecture/equivalence-and-replay.md.
+
+apiVersion: rules-migration/v1
+kind: Workflow
+metadata:
+  name: differential-replay
+  description: Stand up the old-engine oracle, replay prod traces + generated differential through Java, compare key-by-key, emit a parity report.
+
+inputs:
+  unit: { type: object, required: false }        # a DecompositionUnit (VALIDATE scope) — omitted for full-system INTEGRATE
+  cutoverSegments: { type: list, required: false } # INTEGRATE scope: all (market,product) cut over
+  ruleSnapshotHash: { type: string, required: true }   # oracle + Java MUST share this snapshot
+
+stages:
+  - id: stand-up-oracle
+    role: devops
+    skill: devops
+    action: bring-up-old-engine-as-oracle
+    runtime: podman                               # rootless
+    brings:
+      oracle: graaljs-old-engine                  # loaded with the EXACT rule snapshot being migrated
+      java: generated-engine                      # common core + segment modules + decision tables
+      deps:
+        known:       official images + seeded fixtures
+        placeholder: deterministic mock for every open CALLS_EXTERNAL (same mock on both sides)
+      observability: [ otel-collector, prometheus, grafana, loki ]
+    guard:
+      allHealthChecksGreen: true
+      oracleSnapshotMatches: "{{ inputs.ruleSnapshotHash }}"   # snapshot drift invalidates the comparison
+
+  - id: load-trace-corpus
+    role: tester
+    skill: replay
+    action: load-production-traces
+    keyedBy: [ market, product ]                  # per-segment {input, output, ts, segment}
+    masking: deterministic                         # sensitive fields masked at capture; stable across replays
+    guard:
+      minTraceCorpusPerSegment: ">= 1000"          # gates.validation; else escalate to characterize-first
+    produces: replay-cassettes
+
+  - id: generate-differential
+    role: tester
+    skill: validation
+    action: generate-inputs-where-traces-thin
+    methods:
+      segmentTargeted: hold (market,product); vary the unit's read keys across boundary values (thresholds, null, zero, max)
+      propertyBased: fuzz over inferred field domains; shrink on divergence to a minimal failing input
+    invariant: every generated input is run through the LIVE ORACLE for its expected output   # never invent expected values
+
+  - id: replay-golden
+    role: validation
+    skill: replay
+    action: replay-traces-through-java
+    mode: golden-replay                           # assert Java output == recorded oracle output
+    coverage: measure-rules-branches-exercised    # rules the corpus never fires → covered by differential below
+
+  - id: replay-differential
+    role: validation
+    skill: validation
+    action: run-both-engines-compare-live
+    mode: differential                            # run generated inputs through old engine AND Java
+    compare:                                       # equivalence-and-replay.md §5
+      keys: "{{ unit.equivalence.compareKeys }}"  # only the keys the unit owns (full output set at INTEGRATE)
+      tolerance: exact | numeric:1e-9             # exact for strings/enums/bool; epsilon for decimals
+      keySetMismatch: divergence                  # Java writes/omits a key the oracle didn't → always a divergence
+    authorizedDivergence:                          # the ONLY legitimate difference:
+      - droppedDeadRule: must match a registered DeadRule with verdict=drop   # else fails the gate
+    systematicNumericDrift: divergence            # not noise
+
+  - id: emit-parity
+    role: validation
+    action: write-parity-report
+    verdict:
+      green: "Java == oracle on all compareKeys across the bound corpus (+ authorized dead-rule drops only)"
+      red: "any unexplained divergence → FAILED; feed diverging inputs back to planner/extractor"
+    records:                                       # reproducibility (equivalence-and-replay.md §7)
+      - ruleSnapshotHash
+      - oracleImageDigest
+      - corpusHash
+      - generatorSeed
+      - recipeVersions
+      - modelVersion?                              # only if any unit was llm-fallback-generated
+
+gates:
+  validate:                                        # per-unit VALIDATE (state-machine §2)
+    requireGreenBuild: true
+    requireParity: true
+    coverage: ">= floor"
+  integrate:                                       # full-system INTEGRATE (state-machine §6)
+    e2eParityGreen: true                           # held-out traces spanning ALL cutover segments, key-by-key
+    noDanglingExternalPlaceholder: true
+
+outputs:
+  parityReport: artifacts/<run>/parity-report.md
+  divergences: artifacts/<run>/divergences.md      # minimal failing inputs, key diffs, shrunk
+  environmentManifest: artifacts/<run>/environment.yaml
+teardown: podman-down (ephemeral; oracle image digest + manifests retained for audit/repro)
+events: { emitOn: every-transition, sink: run-event-store }

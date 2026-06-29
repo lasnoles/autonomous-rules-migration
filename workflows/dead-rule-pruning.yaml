@@ -1,0 +1,81 @@
+# Dead-rule pruning workflow (the dead-rule-prune playbook).
+# Invoked per dead-rule-prune DecompositionUnit from decomposition.yaml's
+# `execute` stage. This is a NO-CODE unit: it produces no Java, it records which
+# rules are consciously NOT carried into the target and WHY. Dropping a rule is
+# the only authorized output divergence vs the old engine, so it is ALWAYS
+# human-gated and always backed by convergent evidence. See
+# architecture/applicability-and-segmentation.md §4 and execution-playbooks.md §2.
+
+apiVersion: rules-migration/v1
+kind: Workflow
+meta:
+  playbook: true
+  selector: "a DeadRule with verdict=drop (convergent static + trace evidence)"
+metadata:
+  name: dead-rule-pruning
+  description: Collect DeadRule verdicts + evidence, human-gate the drops, record what was dropped and why.
+
+inputs:
+  unit: { type: object, required: true }           # the dead-rule-prune DecompositionUnit (no code)
+  deadRules: { type: list, required: true }         # DeadRule nodes (L2) scoped to this unit
+
+autonomy:
+  requireHumanFor: [dead-rule-prune]                # ALWAYS human — never dropped on inference alone
+
+stages:
+  - id: collect
+    description: Gather every DeadRule verdict with its evidence (applicability-and-segmentation.md §4).
+    skill: segmentation-analyzer
+    reads: [ L2 ]
+    classify:                                       # the five dead kinds + their evidence
+      unreachable: guard unsatisfiable for EVERY live segment   # e.g. references a retired market
+      shadowed:    every written key unconditionally overwritten by a later rule before any read
+      no-reader:   only writes intermediates that feed no engine output
+      disabled:    enabled=false or outside [activeFrom, activeTo]
+      expired:     0 fires across the full trace window AND guard pins a value absent from live traffic
+    produces: dead-rule-register
+
+  - id: verdict-filter
+    description: Only convergent-evidence drops are candidates; everything else is migrated.
+    skill: segmentation-analyzer
+    rule: >
+      verdict=drop requires CONVERGENT evidence (a static reason AND trace evidence).
+      Trace-only low-fires without a static reason → verdict=keep-uncertain by default
+      (absence in traces != unreachable).
+    routes:
+      drop: -> human-gate                           # candidate for exclusion from generation
+      keep-uncertain: -> migrate-as-is              # carried into the target, flagged — NEVER silently removed
+
+  - id: human-gate
+    description: The irreversible decision — surface every drop for explicit sign-off.
+    gate: requireHumanFor                           # dead-rule-prune (gates.review)
+    surface:
+      to: [ STATUS.md, status.json, okf/decisions/ ]
+      shows: { rule, kind, reason, evidence, segmentsAffected }
+    onApprove: { set: "DeadRule.signedOff = true" }
+    onReject:  { set: "DeadRule.verdict = keep-uncertain", route: migrate-as-is }   # redirect: carry it after all
+    wait: true                                      # EXECUTE blocks this unit until signed off
+
+  - id: record-drop
+    description: The no-code output — the audit trail of what left the system and why.
+    action: record-dead-rule-prune
+    writes:
+      unit.deadDropped: [ "{{ rule }} ({{ kind }}: {{ reason }})" ]   # IR DecompositionUnit.deadDropped
+      register: artifacts/<run>/dead-rules.md
+    invariant: >
+      every dropped rule is registered so the differential oracle treats its absence
+      as an AUTHORIZED divergence (equivalence-and-replay.md §5) — any unregistered
+      output difference still fails the parity gate.
+
+  - id: exclude-from-generation
+    description: Tell the planner/code-generator these rules are out of scope.
+    action: mark-excluded
+    effect: dropped rules carry NO COVERS edge and are not lowered to any Step
+
+terminalStates: [ CUTOVER, PAUSED, BLOCKED, FAILED ]   # a prune unit reaches CUTOVER once signed off + recorded
+outputs:
+  deadRuleRegister: artifacts/<run>/dead-rules.md   # rule, kind, reason, evidence, verdict, signedOffBy/At
+note: >
+  keep-uncertain rules are NOT a failure — they are migrated faithfully and flagged.
+  The bar to remove behavior is deliberately high: convergent evidence + a human.
+events: { emitOn: every-transition, sink: run-event-store }
